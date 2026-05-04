@@ -1,39 +1,25 @@
-import { parseArgs } from 'node:util';
-import { type WikiClient } from '../wiki-client.js';
-import { UsageError } from '../errors.js';
-import { type GlobalFlags, outputJson } from '../output.js';
+import type { ApiClient } from '../api-client.js';
 
-export async function searchCommand(
-  args: string[],
-  globals: GlobalFlags,
-  client: WikiClient,
-): Promise<void> {
-  const { values, positionals } = parseArgs({
-    args,
-    options: {
-      limit: { type: 'string', short: 'n' },
-    },
-    allowPositionals: true,
-    strict: false,
-  });
+export interface SearchOptions {
+  query: string;
+  limit: number;
+  json: boolean;
+  client: Pick<ApiClient, 'search'>;
+  write: (s: string) => void;
+}
 
-  const query = positionals.join(' ');
-  if (!query) throw new UsageError('Usage: wai search <query> [--limit N]');
-
-  const limit = values.limit ? parseInt(values.limit as string, 10) : 10;
-  const results = await client.searchPages(query, limit);
-
-  if (globals.json) {
-    outputJson(results);
-  } else {
-    console.log(`${results.length} result${results.length !== 1 ? 's' : ''} for "${query}"`);
-    if (results.length === 0) return;
-    console.log();
-
-    const maxTitle = Math.max(...results.map((r) => r.title.length));
-    for (const r of results) {
-      const words = `${r.wordcount} words`.padStart(10);
-      console.log(`  ${r.title.padEnd(maxTitle)}  ${words}  ${r.snippet}`);
-    }
+export async function runSearch(opts: SearchOptions): Promise<void> {
+  if (!opts.query.trim()) throw new Error('search query is required');
+  const { results } = await opts.client.search(opts.query, opts.limit);
+  if (opts.json) {
+    opts.write(JSON.stringify(results, null, 2));
+    return;
+  }
+  if (results.length === 0) {
+    opts.write('no results\n');
+    return;
+  }
+  for (const r of results) {
+    opts.write(`${r.slug.padEnd(40)} ${r.title} (${r.type})\n`);
   }
 }

@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync, writeFileSync, mkdirSync, appendFileSync, existsSync } from 'node:fs';
+import { readFileSync, readdirSync, writeFileSync, mkdirSync, appendFileSync, existsSync, statSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { join, resolve, isAbsolute } from 'node:path';
 import { execSync } from 'node:child_process';
@@ -12,6 +12,25 @@ import { createCodexHarness } from '../harnesses/codex.js';
 import { createOpenCodeHarness } from '../harnesses/opencode.js';
 import { createCursorHarness } from '../harnesses/cursor.js';
 import { startWiki, findFreePort, writePageDirect, type WikiInstance } from '../wiki.js';
+import { snapshotDirectory } from '../vault.js';
+import matter from 'gray-matter';
+
+/**
+ * Derive a markdown-vault slug from a wiki page title.
+ * Lowercase, strip apostrophes, non-alnum→hyphens, trim hyphens.
+ * Preserves a trailing `.talk` suffix (used to seed talk pages).
+ */
+function titleToSlug(title: string): string {
+  const trimmed = title.trim();
+  const talk = trimmed.endsWith('.talk');
+  const base = talk ? trimmed.slice(0, -5) : trimmed;
+  const slug = base
+    .toLowerCase()
+    .replace(/['‘’]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return talk ? `${slug}.talk` : slug;
+}
 
 export interface E2EOptions {
   suite: string;
@@ -158,24 +177,22 @@ function readManifest(
 }
 
 function readWikiPage(pageTitle: string, env: Record<string, string | undefined>): string {
-  return execWai(`read "${pageTitle}" --raw`, env);
+  // wai read <slug> outputs the body to stdout. Slug derived from title.
+  return execWai(`read "${titleToSlug(pageTitle)}"`, env);
 }
 
-function writeWikiPage(pageTitle: string, wikitext: string, env: Record<string, string | undefined>): void {
-  try {
-    execSync(`wai write "${pageTitle}" -`, { env, encoding: 'utf-8', input: wikitext, timeout: 120_000 });
-  } catch (err: unknown) {
-    // wai write exits 1 when content is identical ("No changes") — ignore that
-    const stderr = (err as { stderr?: string }).stderr ?? '';
-    if (!stderr.includes('No changes')) throw err;
-  }
+function writeWikiPage(pageTitle: string, body: string, env: Record<string, string | undefined>): void {
+  // wai write <slug> --summary "..." --stdin reads body from stdin.
+  execSync(`wai write "${titleToSlug(pageTitle)}" --summary "runner update" --stdin`, {
+    env, encoding: 'utf-8', input: body, timeout: 120_000,
+  });
 }
 
-function restoreSourcePages(
+async function restoreSourcePages(
   resultPath: string,
   env: Record<string, string | undefined>,
   log: Logger,
-): CheckpointResult {
+): Promise<CheckpointResult> {
   const raw = readFileSync(resultPath, 'utf-8');
   const prev: EvalResult = JSON.parse(raw);
 
@@ -184,12 +201,11 @@ function restoreSourcePages(
     throw new Error('Previous result has no passing checkpoint 1');
   }
 
-  const dataPath = env['WIKI_DATA_PATH'];
-  const confPath = dataPath ? join(dataPath, 'LocalSettings.php') : undefined;
+  const vaultPath = env['WHOAMI_ROOT'];
   for (const page of cp1.pages) {
     log.log(`Restoring "${page.title}" (${page.wikitext.length} chars)`);
-    if (confPath) {
-      writePageDirect(confPath, page.title, page.wikitext);
+    if (vaultPath) {
+      await writePageDirect(vaultPath, titleToSlug(page.title), page.wikitext);
     } else {
       writeWikiPage(page.title, page.wikitext, env);
     }
@@ -198,18 +214,36 @@ function restoreSourcePages(
   return cp1;
 }
 
+// Memoization for discoverAllPages: each checkpoint has 4 discovery call
+// sites and the vault rarely changes within a checkpoint. Keyed by vault root
+// + pages-dir mtime so a write between calls invalidates the cache.
+const _discoverCache = new Map<string, { mtime: number; pages: { title: string; ns: number }[] }>();
+
 function discoverAllPages(env: Record<string, string | undefined>): { title: string; ns: number }[] {
-  let changesJson: string;
-  try {
-    changesJson = execWai('changes -n 200 --json', env);
-  } catch {
-    return [];
+  // The old `wai changes -n 200 --json` was removed. Walk the vault's pages/
+  // directly: every .md file is a page; title comes from frontmatter.
+  const root = env['WHOAMI_ROOT'];
+  if (!root) return [];
+  const pagesDir = join(root, 'pages');
+  if (!existsSync(pagesDir)) return [];
+
+  const stat = statSync(pagesDir);
+  const cached = _discoverCache.get(root);
+  if (cached && cached.mtime === stat.mtimeMs) return cached.pages;
+
+  const out: { title: string; ns: number }[] = [];
+  for (const entry of readdirSync(pagesDir, { withFileTypes: true })) {
+    if (entry.isDirectory()) continue;
+    if (!entry.name.endsWith('.md')) continue;
+    try {
+      const raw = readFileSync(join(pagesDir, entry.name), 'utf-8');
+      const fm = matter(raw);
+      const title = (fm.data?.['title'] as string) ?? entry.name.replace(/\.md$/, '');
+      out.push({ title, ns: 0 });
+    } catch { /* skip unparseable files */ }
   }
-  try {
-    return JSON.parse(changesJson);
-  } catch {
-    return [];
-  }
+  _discoverCache.set(root, { mtime: stat.mtimeMs, pages: out });
+  return out;
 }
 
 function discoverSourcePages(env: Record<string, string | undefined>): DiscoveredPage[] {
@@ -436,14 +470,17 @@ function computeWeightedComposite(pageResults: PageResult[], hasExpectedEpisodes
 }
 
 function configureWaiCredentials(wiki: WikiInstance): void {
+  // The new (markdown-vault) wiki has no auth — `wai` reads only the server URL
+  // from ~/.whoami/config.json. We still write a credentials.json for any legacy
+  // tooling that looks for it, but username/password are placeholders.
   const configDir = join(homedir(), '.whoami');
   mkdirSync(configDir, { recursive: true });
 
   const credPath = join(configDir, 'credentials.json');
   const credentials = JSON.stringify({
     server: wiki.url,
-    username: wiki.username,
-    password: wiki.password,
+    username: 'eval',
+    password: '',
     role: 'owner',
   }, null, 2);
   writeFileSync(credPath, credentials + '\n', { mode: 0o600 });
@@ -584,14 +621,14 @@ async function runCheckpointLoop(
         startIndex++;
       }
 
-      // Write only the latest version of each page (avoids duplicate writes)
-      // Use PHP CLI directly when available (faster, no HTTP timeout issues)
-      const dataPath = env['WIKI_DATA_PATH'];
-      const confPath = dataPath ? join(dataPath, 'LocalSettings.php') : undefined;
+      // Write only the latest version of each page (avoids duplicate writes).
+      // When the wiki vault is in-process, write directly to the markdown files;
+      // otherwise fall back to `wai write` over HTTP.
+      const vaultPath = env['WHOAMI_ROOT'];
       for (const [title, { page }] of pagesToRestore) {
         log.log(`Restoring "${title}" (${page.wikitext.length} chars)`);
-        if (confPath) {
-          writePageDirect(confPath, title, page.wikitext);
+        if (vaultPath) {
+          await writePageDirect(vaultPath, titleToSlug(title), page.wikitext);
         } else {
           writeWikiPage(title, page.wikitext, env);
         }
@@ -606,7 +643,10 @@ async function runCheckpointLoop(
           const sourcePath = isAbsolute(source.path) ? source.path : join(dir, source.path);
           log.log(`Snapshotting ${sourcePath} into vault`);
           try {
-            execWai(`snapshot "${sourcePath}"`, env);
+            const vault = env['WHOAMI_ROOT'];
+            if (!vault) throw new Error('WHOAMI_ROOT env not set');
+            const id = snapshotDirectory(vault, sourcePath);
+            log.log(`Snapshot ${id} written for ${sourcePath}`);
           } catch (err) {
             log.error(`Snapshot failed for ${sourcePath}: ${err}`);
           }
@@ -768,18 +808,12 @@ async function runCases(
     const caseStart = Date.now();
     log.log(`=== Case ${testCase.id}: ${testCase.description} ===`);
 
-    // Step 1: Create task
-    let taskId: string;
-    log.log('Creating task');
-    try {
-      const taskOutput = execWai(`task create -m "${testCase.description}"`, env);
-      const idMatch = taskOutput.match(/(\d{4})/);
-      taskId = idMatch ? idMatch[1] : 'unknown';
-      log.log(`Task created: ${taskId}`);
-    } catch (err) {
-      log.error(`Failed to create task for ${testCase.id}: ${err}`);
-      continue;
-    }
+    // Step 1: Synthesize a task identifier. The old `wai task create` command
+    // (Task: namespace) was removed in Plan G — task tracking is out-of-band
+    // now. We use a deterministic ID derived from the test case so logs and
+    // result files stay correlatable across runs.
+    const taskId = testCase.id.replace(/[^a-z0-9]/gi, '-').slice(0, 40);
+    log.log(`Task id (synthetic): ${taskId}`);
 
     const subject = testCase.subject ?? testCase.description.split(':').pop()?.trim() ?? testCase.id;
     const threshold = options.checkpointThreshold ?? testCase.checkpointThreshold ?? 0.7;
@@ -858,7 +892,7 @@ async function runCases(
     if (options.fromResult) {
       // Restore source pages from a previous result, skip Phase 1 harness
       log.log(`Restoring checkpoint 1 from ${options.fromResult}`);
-      const prevCp1 = restoreSourcePages(options.fromResult, env, log);
+      const prevCp1 = await restoreSourcePages(options.fromResult, env, log);
       checkpoints.push(prevCp1);
       allPageResults.push(...prevCp1.pages);
       checkpoint1Failed = !prevCp1.passed;
@@ -871,7 +905,10 @@ async function runCases(
         const sourcePath = isAbsolute(source.path) ? source.path : join(dir, source.path);
         log.log(`Snapshotting ${sourcePath} into vault`);
         try {
-          execWai(`snapshot "${sourcePath}"`, env);
+          const vault = env['WHOAMI_ROOT'];
+          if (!vault) throw new Error('WHOAMI_ROOT env not set');
+          const id = snapshotDirectory(vault, sourcePath);
+          log.log(`Snapshot ${id} written for ${sourcePath}`);
         } catch (err) {
           log.error(`Snapshot failed for ${sourcePath}: ${err}`);
         }
@@ -1087,8 +1124,8 @@ export async function runE2E(options: E2EOptions): Promise<EvalResult[]> {
     port = parseInt(process.env['WIKI_PORT'] ?? '8081', 10);
   }
   log.log(`Starting isolated wiki on port ${port}`);
-  const wiki = await startWiki(port);
-  log.log(`Wiki ready at ${wiki.url} (data: ${wiki.dataPath})`);
+  const wiki = await startWiki({ port });
+  log.log(`Wiki ready at ${wiki.url} (vault: ${wiki.vaultPath})`);
 
   try {
     const env: Record<string, string | undefined> = { ...process.env, ...wiki.env };
@@ -1105,7 +1142,7 @@ export async function runE2E(options: E2EOptions): Promise<EvalResult[]> {
       await waitForEnter(`\n==> Wiki is running at ${wiki.url}\n    Press Enter to tear down and exit...`);
     }
     log.log('Tearing down wiki');
-    wiki.destroy();
+    await wiki.destroy();
   }
 }
 
